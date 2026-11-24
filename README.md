@@ -4,4 +4,4 @@ A header-only C++20 library of type-safe units, unit-aware vectors, mechanism mo
 
 Save a new version of PDCSU:
 
-`git archive --prefix=pdcsu_trN/ -o pdcsu_trN.zip HEAD`
+`gh release create tr_21 pdcsu_tr21.zip -R prak132/PDCSU --target 2c1fde8 --title tr_21 --notes ""`
