@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "control/util.h"
-#include "util/math/solvers.h"
 #include "util/sysdef.h"
 
 #ifdef _MSC_VER
@@ -40,117 +39,144 @@ struct ICNORTuningParameters {
   double z_fudge = 1.0;
   double load_scale = 1.0;
   double friction_scale = 1.0;
-};
-
-struct ICNORLearningSample {
-  double position;
-  double velocity;
-  double output_raw;
-  double load_nm;
-};
-
-struct ICNORCompiledLearningSample {
-  double real_vel;
-  double Zterm;
-  double ZLterm;
-  double ZFterm;
+  double load_bias_nm = 0.0;
 };
 
 struct ICNORLearnerMinInfo {
-  double tau_max;
-  double w_f;
-  double Z_init;
-  double scaling_factor;
-  double friction_init;
+  double a_nom;       // nominal 1 - exp(-Z dt), Z from unlimited torque
+  double nm_to_norm;  // motor-side Nm -> normalized output
+  double dmax;        // max |u - v/w_f| the current limit allows
+  double err_scale;   // position error (rad) mapped to tanh(1)
 };
 
-struct LearningRates {
-  static constexpr double kLoadScaleLearningRate = 0.05;
-  static constexpr double kFrictionScaleLearningRate = 0.05;
-  static constexpr double kZLearningRate = 0.01;
+// One control cycle. Everything normalized: 1.0 = free speed / full output.
+struct ICNORLearnerStep {
+  double n;        // measured velocity / free speed
+  double intent;   // ICNOR plan output + accumulator (no feedforward)
+  double base;     // full output before the residual is added
+  double load;     // modeled gravity + viscous load, normalized
+  double fric;     // modeled friction, signed, normalized
+  double pos_err;  // target - position, rad
+  bool active;     // false while hysteresis holds position
 };
+}  // namespace icnor_internal
 
-class ICNOR;
-}
-
-class ICNORLearner : public std::enable_shared_from_this<ICNORLearner> {
+/*
+ * Online learner, two parts sharing one sample stream:
+ *  1. RLS on the discrete motor model
+ *       dn = a(u - n) - a*ls*load - a*fs*fric - a*bias
+ *     -> z_fudge, load_scale, friction_scale, bias, applied to ICNOR and the
+ *     feedforward every replan. One RLS per command->sensor delay
+ *     0..kMaxDelay; the one with the lowest prediction error wins, so latency
+ *     needs no tuning either.
+ *  2. Jordan-style RNN residual added to ICNOR's output. Carried state is the
+ *     last kHist residuals plus the RLS estimates. Target, known D+1 steps
+ *     late: the residual that would have made the plant follow ICNOR's intent,
+ *       r* = r_j - (dn_obs - a(intent_j - n)) / a
+ *     Trained by SGD with 1-step truncation; output gated in over kWarm
+ *     samples and clamped to +-residual_limit.
+ */
+class ICNORLearner {
 public:
-  explicit ICNORLearner(std::string &storage_path,
-      const icnor_internal::ICNORLearnerMinInfo &min_info);
-  ~ICNORLearner();
+  static constexpr int kMaxDelay = 4;
+  static constexpr int kHist = 3;
+  static constexpr int kIn = 6 + kHist + 4;
+  static constexpr int kHid = 8;
+
+  ICNORLearner(const std::string &storage_path,
+      const icnor_internal::ICNORLearnerMinInfo &info);
+  ~ICNORLearner() { waitForIO(); }
 
   void setStoragePath(const std::string &path);
   std::string storagePath() const;
+  // 0 disables the residual (parameter estimation still runs).
+  void setResidualLimit(double limit) { residual_limit_ = std::abs(limit); }
 
-  void putLearningSample(const icnor_internal::ICNORLearningSample &sample);
-  void processCompiledSamples();
+  // Feed this cycle; returns the residual to add to the output.
+  double step(const icnor_internal::ICNORLearnerStep &s);
+
+  icnor_internal::ICNORTuningParameters getCurrentTuning() const;
+  int delaySteps() const { return best_delay_; }
 
   void loadAsync();
   void saveAsync();
 
-  icnor_internal::ICNORTuningParameters getCurrentTuning() const;
-
 private:
-  static std::string ensureExtension(std::string path);
-  static bool endsWithInsensitive(
-      const std::string &value, const std::string &ending);
+  struct RLS {
+    std::array<double, 4> th{};
+    std::array<std::array<double, 4>, 4> P{};
+    double mse = 1e-4;
+    void reset(const std::array<double, 4> &theta, double p0) {
+      th = theta;
+      for (int i = 0; i < 4; ++i)
+        for (int j = 0; j < 4; ++j) P[i][j] = i == j ? p0 : 0.0;
+    }
+    void update(const std::array<double, 4> &phi, double y);
+  };
+  struct Hist {
+    double n = 0, u_eff = 0, intent = 0, load = 0, fric = 0, r = 0;
+    bool trainable = false;
+    std::array<double, kIn> in{};
+  };
+
+  static constexpr double kStick = 0.01;  // |n| below this: stiction, skip
+  static constexpr double kLr = 0.02;
+  static constexpr long kWarm = 400;
+  static constexpr long kSaveEvery = 1000;
+  static constexpr double kP0 = 1.0;
+  static constexpr long kPickDelayAt = 200;  // samples before trusting a delay
+
+  double a_hat() const;
+  double forward(const std::array<double, kIn> &x,
+      std::array<double, kHid> *hid = nullptr) const;
+  void train(const std::array<double, kIn> &x, double target);
+  void pickUpLoaded();
+  std::string serialize() const;
+  bool deserialize(std::istream &in);
   void waitForIO();
 
-  mutable std::mutex mutex_;
+  const icnor_internal::ICNORLearnerMinInfo info_;
+  std::array<RLS, kMaxDelay + 1> rls_;
+  int best_delay_ = 1;
+  std::array<Hist, kMaxDelay + 1> ring_{};  // ring_[(head_ - i)] = i back
+  int head_ = 0;
+  long seen_ = 0;
+  long rls_updates_ = 0;
+  long trained_ = 0;
+  double residual_limit_ = 0.1;
+
+  std::array<std::array<double, kIn>, kHid> W1_{};
+  std::array<double, kHid> b1_{}, W2_{};
+  double b2_ = 0.0;
+  std::array<double, kHist> r_hist_{};
+
+  mutable std::mutex mutex_;  // guards storage_path_ and pending_
   std::string storage_path_;
-  mutable std::mutex io_mutex_;
+  std::unique_ptr<ICNORLearner> pending_;  // loaded state awaiting pickup
+  std::mutex io_mutex_;
   std::future<void> io_future_;
-
-  double tuned_z_fudge_ = 1.0;
-  double tuned_load_scale_ = 1.0;
-  double tuned_friction_scale_ = 1.0;
-
-  double prev_time_s_ = 0.0;
-  double init_v_ = 0.0;
-
-  double accum_Zterm_v = 0.0;
-  double accum_ZLterm_v = 0.0;
-  double accum_ZFterm_v = 0.0;
-
-  const icnor_internal::ICNORLearnerMinInfo min_info_;
-  static inline const size_t kSampleWindowSize = 30U;
-  std::vector<icnor_internal::ICNORCompiledLearningSample> compiled_samples_;
 };
 
-inline ICNORLearner::ICNORLearner(std::string &storage_path,
-    const icnor_internal::ICNORLearnerMinInfo &min_info)
-    : storage_path_(ensureExtension(std::move(storage_path))),
-      min_info_(min_info),
-      compiled_samples_() {
-  if (!storage_path_.empty()) { loadAsync(); }
-  compiled_samples_.reserve(kSampleWindowSize);
-}
-
-inline ICNORLearner::~ICNORLearner() { waitForIO(); }
-
-inline std::string ICNORLearner::ensureExtension(std::string path) {
-  constexpr const char *kExt = ".iclearn";
-  if (path.empty()) return path;
-  if (!endsWithInsensitive(path, kExt)) { path += kExt; }
-  return path;
-}
-
-inline bool ICNORLearner::endsWithInsensitive(
-    const std::string &value, const std::string &ending) {
-  if (ending.size() > value.size()) return false;
-  auto start = value.size() - ending.size();
-  for (size_t i = 0; i < ending.size(); ++i) {
-    if (std::tolower(static_cast<unsigned char>(value[start + i])) !=
-        std::tolower(static_cast<unsigned char>(ending[i]))) {
-      return false;
-    }
-  }
-  return true;
+inline ICNORLearner::ICNORLearner(const std::string &storage_path,
+    const icnor_internal::ICNORLearnerMinInfo &info)
+    : info_(info) {
+  for (auto &r : rls_) r.reset({info_.a_nom, info_.a_nom, info_.a_nom, 0.0}, kP0);
+  uint32_t seed = 846;  // fixed: same robot, same init
+  auto rnd = [&seed] {
+    seed = seed * 1664525u + 1013904223u;
+    return (seed >> 8) / double(1u << 24) - 0.5;
+  };
+  for (auto &row : W1_)
+    for (auto &w : row) w = rnd() * 0.6;
+  setStoragePath(storage_path);
+  loadAsync();
 }
 
 inline void ICNORLearner::setStoragePath(const std::string &path) {
   std::lock_guard<std::mutex> lock(mutex_);
-  storage_path_ = ensureExtension(path);
+  storage_path_ = path;
+  if (!path.empty() && (path.size() < 8 || path.substr(path.size() - 8) != ".iclearn"))
+    storage_path_ += ".iclearn";
 }
 
 inline std::string ICNORLearner::storagePath() const {
@@ -158,163 +184,215 @@ inline std::string ICNORLearner::storagePath() const {
   return storage_path_;
 }
 
-inline void ICNORLearner::waitForIO() {
-  std::future<void> worker;
-  {
-    std::lock_guard<std::mutex> lock(io_mutex_);
-    if (io_future_.valid()) { worker = std::move(io_future_); }
+inline void ICNORLearner::RLS::update(const std::array<double, 4> &phi, double y) {
+  std::array<double, 4> Pphi{};
+  double denom = 0.0, e = y, tr = 0.0;
+  for (int i = 0; i < 4; ++i) {
+    for (int j = 0; j < 4; ++j) Pphi[i] += P[i][j] * phi[j];
+    e -= th[i] * phi[i];
+    tr += P[i][i];
   }
-  if (worker.valid()) { worker.get(); }
+  // ponytail: forgetting off once P grows past P0 (windup guard); a
+  // directional-forgetting RLS if estimates drift during long idle holds.
+  const double lambda = tr > 4.0 * kP0 ? 1.0 : 0.998;
+  for (int i = 0; i < 4; ++i) denom += phi[i] * Pphi[i];
+  denom += lambda;
+  for (int i = 0; i < 4; ++i) {
+    th[i] += Pphi[i] / denom * e;
+    for (int j = 0; j < 4; ++j) P[i][j] = (P[i][j] - Pphi[i] * Pphi[j] / denom) / lambda;
+  }
+  mse += 0.002 * (e * e - mse);  // ~5 s window at 100 Hz
 }
 
-inline void ICNORLearner::loadAsync() {
-  std::string path;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (storage_path_.empty()) return;
-    path = storage_path_;
-  }
-
-  waitForIO();
-
-  auto task = [this, path]() {
-    std::ifstream in(path);
-    if (!in.is_open()) return;
-
-    double tuned_z = 1.0, tuned_load_scale = 1.0, tuned_friction_scale = 1.0;
-    if (!(in >> tuned_z >> tuned_load_scale >> tuned_friction_scale)) return;
-
-    {
-      std::lock_guard<std::mutex> lock(mutex_);
-      tuned_z_fudge_ = std::clamp(tuned_z, 0.3, 3.0);
-      tuned_load_scale_ = std::clamp(tuned_load_scale, 0.5, 2.0);
-      tuned_friction_scale_ = std::clamp(tuned_friction_scale, 0.5, 2.0);
-    }
-  };
-
-  {
-    std::lock_guard<std::mutex> io_lock(io_mutex_);
-    io_future_ = std::async(std::launch::async, std::move(task));
-  }
-}
-
-inline void ICNORLearner::saveAsync() {
-  {
-    std::lock_guard<std::mutex> io_lock(io_mutex_);
-    if (io_future_.valid() && io_future_.wait_for(std::chrono::seconds(0)) !=
-                                  std::future_status::ready) {
-      return;
-    }
-  }
-
-  std::string path;
-  std::string data;
-  {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (storage_path_.empty()) return;
-    path = storage_path_;
-    std::ostringstream oss;
-    oss << std::setprecision(17) << tuned_z_fudge_ << ' ' << tuned_load_scale_
-        << ' ' << tuned_friction_scale_ << '\n';
-    data = oss.str();
-  }
-
-  auto task = [path, data]() {
-    std::ofstream out(path, std::ios::trunc);
-    if (!out.is_open()) return;
-    out << data;
-    if (!out.good()) return;
-  };
-
-  {
-    std::lock_guard<std::mutex> io_lock(io_mutex_);
-    io_future_ = std::async(std::launch::async, std::move(task));
-  }
+inline double ICNORLearner::a_hat() const {
+  return std::clamp(rls_[best_delay_].th[0], 1e-3, 0.95);
 }
 
 inline icnor_internal::ICNORTuningParameters
 ICNORLearner::getCurrentTuning() const {
-  std::lock_guard<std::mutex> lock(mutex_);
-  icnor_internal::ICNORTuningParameters params;
-  params.z_fudge = tuned_z_fudge_;
-  params.load_scale = tuned_load_scale_;
-  params.friction_scale = tuned_friction_scale_;
-  return params;
+  icnor_internal::ICNORTuningParameters t;
+  if (rls_updates_ < kPickDelayAt) return t;  // delay not picked: nominal
+  const auto &th = rls_[best_delay_].th;
+  const double a = a_hat();
+  t.z_fudge = std::clamp(
+      std::log(1.0 - a) / std::log(1.0 - info_.a_nom), 0.2, 5.0);
+  t.load_scale = std::clamp(th[1] / a, 0.2, 5.0);
+  t.friction_scale = std::clamp(th[2] / a, 0.0, 5.0);
+  t.load_bias_nm = std::clamp(th[3] / a, -0.3, 0.3) / info_.nm_to_norm;
+  return t;
 }
 
-inline void ICNORLearner::putLearningSample(
-    const icnor_internal::ICNORLearningSample &sample) {
-  // intint (u(t)-w(t) + (frdir*F+load*L * (w_f / tau_max)))*Z
-
-  double now_s = std::chrono::duration_cast<std::chrono::duration<double>>(
-      std::chrono::steady_clock::now().time_since_epoch())
-                     .count();
-
-  double dt = std::clamp(now_s - prev_time_s_, 0.005, 0.05);
-  prev_time_s_ = now_s;
-
-  if (compiled_samples_.size() == 0) {
-    if (std::abs(sample.velocity) < min_info_.w_f * 0.05) { return; }
-    accum_Zterm_v = sample.velocity;
-    accum_ZLterm_v = 0.0;
-    accum_ZFterm_v = 0.0;
-    init_v_ = sample.velocity;
-  } else {
-    double zTermAccel =
-        std::clamp((sample.output_raw -
-                       (accum_Zterm_v + accum_ZLterm_v + accum_ZFterm_v)),
-            -min_info_.w_f, min_info_.w_f) *
-        min_info_.Z_init;
-
-    double maxZTermAccel =
-        min_info_.Z_init * min_info_.w_f * min_info_.scaling_factor;
-    accum_Zterm_v += dt * std::clamp(zTermAccel, -maxZTermAccel, maxZTermAccel);
-    accum_ZFterm_v -= dt * std::tanh(sample.velocity / min_info_.w_f * 15.0) *
-                      min_info_.Z_init * min_info_.w_f / min_info_.tau_max;
-    accum_ZLterm_v -= dt * sample.load_nm * min_info_.Z_init * min_info_.w_f /
-                      min_info_.tau_max;
+inline double ICNORLearner::forward(
+    const std::array<double, kIn> &x, std::array<double, kHid> *hid) const {
+  double out = b2_;
+  for (int i = 0; i < kHid; ++i) {
+    double z = b1_[i];
+    for (int j = 0; j < kIn; ++j) z += W1_[i][j] * x[j];
+    const double h = std::tanh(z);
+    if (hid) (*hid)[i] = h;
+    out += W2_[i] * h;
   }
+  return out;
+}
 
-  compiled_samples_.push_back(icnor_internal::ICNORCompiledLearningSample{
-      sample.velocity, accum_Zterm_v, accum_ZLterm_v, accum_ZFterm_v});
+inline void ICNORLearner::train(const std::array<double, kIn> &x, double target) {
+  std::array<double, kHid> h{};
+  const double g = std::clamp(forward(x, &h) - target, -0.05, 0.05) * kLr;
+  b2_ -= g;
+  for (int i = 0; i < kHid; ++i) {
+    const double gz = g * W2_[i] * (1.0 - h[i] * h[i]);
+    W2_[i] -= g * h[i];
+    b1_[i] -= gz;
+    for (int j = 0; j < kIn; ++j) W1_[i][j] -= gz * x[j];
+  }
+  ++trained_;
+}
 
-  if (compiled_samples_.size() >= kSampleWindowSize) {
-    if (std::abs(init_v_ - sample.velocity) > min_info_.w_f * 0.1) {
-      processCompiledSamples();
+inline double ICNORLearner::step(const icnor_internal::ICNORLearnerStep &s) {
+  pickUpLoaded();
+  if (!std::isfinite(s.n) || !std::isfinite(s.base) ||
+      !std::isfinite(s.intent))
+    return 0.0;
+  auto at = [this](int back) -> Hist & {
+    return ring_[(head_ - back + 2 * (kMaxDelay + 1)) % (kMaxDelay + 1)];
+  };
+
+  // 1) learn from the transition that just finished (k-1 -> k)
+  if (seen_ > kMaxDelay) {
+    const Hist &prev = at(0);
+    const double dn = s.n - prev.n;
+    if (std::abs(prev.n) > kStick || std::abs(s.n) > kStick) {
+      for (int d = 0; d <= kMaxDelay; ++d)
+        rls_[d].update({at(d).u_eff - prev.n, -prev.load, -prev.fric, -1.0}, dn);
+      ++rls_updates_;
+      // Free pick at warm-up, then only switch on a clear win (hysteresis).
+      // Everything downstream waits for the pick: a wrong delay biases all
+      // estimates (inertia drifted 1.0 -> 0.3 on an exact plant).
+      const double margin = rls_updates_ == kPickDelayAt ? 1.0 : 0.8;
+      if (rls_updates_ >= kPickDelayAt) {
+        for (int d = 0; d <= kMaxDelay; ++d)
+          if (rls_[d].mse < margin * rls_[best_delay_].mse) best_delay_ = d;
+      }
+      const Hist &j = at(best_delay_);
+      if (j.trainable && residual_limit_ > 0.0 &&
+          rls_updates_ >= kPickDelayAt) {
+        const double a = a_hat();
+        const double e = dn - a * (j.intent - prev.n);
+        train(j.in, std::clamp(j.r - e / a, -residual_limit_, residual_limit_));
+      }
     }
-    compiled_samples_.clear();
-    accum_Zterm_v = 0.0;
-    accum_ZLterm_v = 0.0;
-    accum_ZFterm_v = 0.0;
   }
+
+  // 2) residual for this cycle; state = past residuals + parameter estimates
+  const auto t = getCurrentTuning();
+  std::array<double, kIn> x{s.intent, s.n, s.intent - s.n,
+      std::tanh(s.pos_err / info_.err_scale), std::tanh(s.n / kStick), 1.0};
+  for (int i = 0; i < kHist; ++i) x[6 + i] = r_hist_[i] * 10.0;
+  x[6 + kHist] = std::clamp(t.z_fudge - 1.0, -3.0, 3.0);
+  x[7 + kHist] = std::clamp(t.load_scale - 1.0, -3.0, 3.0);
+  x[8 + kHist] = std::clamp(t.friction_scale - 1.0, -3.0, 3.0);
+  x[9 + kHist] = t.load_bias_nm * info_.nm_to_norm * 10.0;
+
+  double r = 0.0;
+  if (s.active && residual_limit_ > 0.0) {
+    const double gate = std::min(1.0, double(trained_) / kWarm);
+    r = std::clamp(gate * forward(x), -residual_limit_, residual_limit_);
+    if (!std::isfinite(r)) r = 0.0;
+  }
+
+  const double u = s.base + r;
+  double u_eff = std::clamp(u, -1.0, 1.0);
+  u_eff = std::clamp(u_eff, s.n - info_.dmax, s.n + info_.dmax);
+  head_ = (head_ + 1) % (kMaxDelay + 1);
+  at(0) = Hist{s.n, u_eff, s.intent, s.load, s.fric, r,
+      s.active && std::abs(u_eff - u) < 1e-9, x};
+  ++seen_;
+  std::rotate(r_hist_.rbegin(), r_hist_.rbegin() + 1, r_hist_.rend());
+  r_hist_[0] = r;
+
+  if (rls_updates_ > 0 && rls_updates_ % kSaveEvery == 0) saveAsync();
+  return r;
 }
 
-inline void ICNORLearner::processCompiledSamples() {
-  std::vector<math::LS3x3::LS3x3Input> inputs;
-  for (const auto &sample : compiled_samples_) {
-    inputs.push_back(math::LS3x3::LS3x3Input{
-        sample.Zterm, sample.ZLterm, sample.ZFterm, sample.real_vel});
+inline std::string ICNORLearner::serialize() const {
+  std::ostringstream o;
+  o << std::setprecision(17) << "icnor-rnn1 " << best_delay_ << ' '
+    << rls_updates_ << ' ' << trained_;
+  for (double v : rls_[best_delay_].th) o << ' ' << v;
+  for (const auto &row : W1_)
+    for (double v : row) o << ' ' << v;
+  for (double v : b1_) o << ' ' << v;
+  for (double v : W2_) o << ' ' << v;
+  o << ' ' << b2_ << '\n';
+  return o.str();
+}
+
+inline bool ICNORLearner::deserialize(std::istream &in) {
+  std::string tag;
+  std::array<double, 4> th{};
+  if (!(in >> tag) || tag != "icnor-rnn1") return false;
+  if (!(in >> best_delay_ >> rls_updates_ >> trained_)) return false;
+  for (double &v : th) in >> v;
+  for (auto &row : W1_)
+    for (double &v : row) in >> v;
+  for (double &v : b1_) in >> v;
+  for (double &v : W2_) in >> v;
+  in >> b2_;
+  if (!in || best_delay_ < 0 || best_delay_ > kMaxDelay) return false;
+  for (auto &r : rls_) r.reset(th, 0.1 * kP0);  // trust saved values more
+  return true;
+}
+
+inline void ICNORLearner::pickUpLoaded() {
+  std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+  if (!lock || !pending_) return;
+  const auto &p = *pending_;
+  rls_ = p.rls_;
+  best_delay_ = p.best_delay_;
+  rls_updates_ = p.rls_updates_;
+  trained_ = p.trained_;
+  W1_ = p.W1_;
+  b1_ = p.b1_;
+  W2_ = p.W2_;
+  b2_ = p.b2_;
+  pending_.reset();
+}
+
+inline void ICNORLearner::waitForIO() {
+  std::future<void> worker;
+  {
+    std::lock_guard<std::mutex> lock(io_mutex_);
+    worker = std::move(io_future_);
   }
-  auto sol = math::LS3x3::solve(inputs);
-  if (sol.r2 > 0.5) {
-    double conf = (sol.r2 - 0.5) * 2.0;
+  if (worker.valid()) worker.get();
+}
 
-    double z_new_fudge = std::clamp(sol.A, 0.25, 3.0);
-    double load_new_scale = std::clamp(sol.B, 0.5, 2.0);
-    double friction_new_scale = std::clamp(sol.C, 0.5, 2.0);
+inline void ICNORLearner::loadAsync() {
+  const std::string path = storagePath();
+  if (path.empty()) return;
+  waitForIO();
+  std::lock_guard<std::mutex> io_lock(io_mutex_);
+  io_future_ = std::async(std::launch::async, [this, path] {
+    std::ifstream in(path);
+    if (!in.is_open()) return;
+    auto loaded = std::make_unique<ICNORLearner>("", info_);
+    if (!loaded->deserialize(in)) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    pending_ = std::move(loaded);
+  });
+}
 
-    tuned_z_fudge_ += (z_new_fudge - tuned_z_fudge_) * conf *
-                      icnor_internal::LearningRates::kZLearningRate;
-    tuned_load_scale_ += (load_new_scale - tuned_load_scale_) * conf *
-                         icnor_internal::LearningRates::kLoadScaleLearningRate;
-    tuned_friction_scale_ +=
-        (friction_new_scale - tuned_friction_scale_) * conf *
-        icnor_internal::LearningRates::kFrictionScaleLearningRate;
-
-    saveAsync();
-  }
-
-  compiled_samples_.clear();
+inline void ICNORLearner::saveAsync() {
+  const std::string path = storagePath();
+  if (path.empty()) return;
+  std::lock_guard<std::mutex> io_lock(io_mutex_);
+  if (io_future_.valid() &&
+      io_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+    return;  // never block the control loop on disk
+  io_future_ = std::async(std::launch::async, [path, data = serialize()] {
+    std::ofstream out(path, std::ios::trunc);
+    out << data;
+  });
 }
 
 }  // namespace pdcsu::control
@@ -360,8 +438,6 @@ private:
   double alphaS = 0.0, betaS = 0.0, gammaS = 0.0;
 
   ICNORTuningParameters tuning_params_;
-  std::weak_ptr<ICNORLearner> learner_;
-  bool learner_tuning_applied_ = false;
 
   double last_t_hi_init_ = 0.0;
   double last_t_lo_init_ = 0.0;
@@ -620,15 +696,6 @@ private:
 
 public:
   std::tuple<double, double, double, double, double> optimize() {
-    if (!learner_tuning_applied_) {
-      auto learner = learner_.lock();
-      if (learner && !learner->storagePath().empty()) {
-        auto tuning = learner->getCurrentTuning();
-        applyTuningParameters(tuning);
-      }
-      learner_tuning_applied_ = true;
-    }
-
     double t_lo = t_lo_init, t_hi = t_hi_init;
 
     auto feas_hi = solve_if_feasible(t_hi);
@@ -681,15 +748,11 @@ public:
         this->tstar, this->zeta, this->alphaS, this->betaS, this->gammaS);
   }
 
-  void attachLearner(const std::shared_ptr<ICNORLearner> &learner) {
-    learner_ = learner;
-  }
-
   void applyTuningParameters(const ICNORTuningParameters &params) {
     ICNORTuningParameters tuned = params;
-    tuned.z_fudge = std::clamp(tuned.z_fudge, 0.25, 3.0);
-    tuned.load_scale = std::clamp(tuned.load_scale, 0.5, 2.0);
-    tuned.friction_scale = std::clamp(tuned.friction_scale, 0.5, 2.0);
+    tuned.z_fudge = std::clamp(tuned.z_fudge, 0.2, 5.0);
+    tuned.load_scale = std::clamp(tuned.load_scale, 0.2, 5.0);
+    tuned.friction_scale = std::clamp(tuned.friction_scale, 0.0, 5.0);
     tuning_params_ = tuned;
     z_fudge_ = tuning_params_.z_fudge;
     load_scale_ = tuning_params_.load_scale;
@@ -873,12 +936,20 @@ public:
         icnor(constructICNOR(plant.def_bldc.free_speed * 0.85)) {}
 
   /* NOTE: call attachLearner after setting constraints */
-  std::shared_ptr<ICNORLearner> attachLearner(std::string &storage_path) {
+  std::shared_ptr<ICNORLearner> attachLearner(const std::string &storage_path) {
+    const double wr = (plant.def_bldc.operating_voltage /
+                       plant.def_bldc.stall_current).value();
+    const double rc = plant.circuit_res.value();
+    const double tau = plant.def_bldc.stall_torque.value() * wr / (wr + rc);
+    const double Z = tau / (plant.inertia.value() *
+                               radps_t(plant.def_bldc.free_speed).value());
     learner_ = std::make_shared<ICNORLearner>(storage_path,
-        ICNORLearnerMinInfo{plant.def_bldc.stall_torque.value(),
-            radps_t(plant.def_bldc.free_speed).value(), icnor->getZ(),
-            scaling_factor, plant.friction.value()});
-    if (icnor) { icnor->attachLearner(learner_); }
+        ICNORLearnerMinInfo{
+            1.0 - std::exp(-Z * second_t(plant.control_period).value()),
+            1.0 / tau,
+            (current_limit / plant.def_bldc.stall_current).value() *
+                (wr + rc) / wr,
+            std::max(desat_thresh.value() * 0.5, 1e-3)});
     return learner_;
   }
 
@@ -933,10 +1004,12 @@ public:
         u_abs(P - P_) > radps_t(kVelReoptThreshold) ||
         projection >= projected_output_.size() - 1) {
       pos_accumulator_.reset();
+      if (learner_) { icnor->applyTuningParameters(learner_->getCurrentTuning()); }
       icnor->setTargetAndState(T, P, x0, v0);
       icnor->optimize();
       const auto &tuning = icnor->getTuningParameters();
-      ffModel.setLoadAdjustments(tuning.load_scale, 0.0, tuning.friction_scale);
+      ffModel.setLoadAdjustments(
+          tuning.load_scale, tuning.load_bias_nm, tuning.friction_scale);
       projected_output_ = icnor->getProjectedOutput(
           projection_horizon, desat_thresh.value(), inner_desat);
       projection = 0U;
@@ -968,14 +1041,24 @@ public:
             : pos_accumulator_.update(pos_error, v0, control_period_sec,
                   activation_threshold, main_output);
 
+    double residual = 0.0;
     if (learner_) {
-      learner_->putLearningSample(ICNORLearningSample{x0.value(), v0.value(),
-          (main_output + accumulator_output) *
-              radps_t(plant.def_bldc.free_speed).value(),
-          plant.load_function(x0, v0).value()});
+      const double n = v0_normalized;
+      const double wr = (plant.def_bldc.operating_voltage /
+                         plant.def_bldc.stall_current).value();
+      const double tau_norm = (plant.circuit_res.value() + wr) /
+                              (wr * plant.def_bldc.stall_torque.value());
+      // ponytail: viscous term folded into load; give it its own RLS column
+      // if a mechanism is mostly viscous.
+      const nm_t visc = u_copysign(plant.viscous_damping * u_abs(v0), v0);
+      residual = learner_->step(ICNORLearnerStep{n,
+          orig_output + accumulator_output, main_output + accumulator_output,
+          (plant.load_function(x0, v0) + visc).value() * tau_norm,
+          plant.friction.value() * tau_norm * std::tanh(2.0 * n),  // SimBLDC shape
+          pos_error.value(), !cut});
     }
 
-    return main_output + accumulator_output;
+    return main_output + accumulator_output + residual;
   }
 
   bool hasValidSolution() const {
@@ -1028,7 +1111,6 @@ private:
     bldc2.stall_torque = nm_t(adjusted_tau);
     defPlant2.def_bldc = bldc2;
     auto instance = std::make_unique<ICNOR>(defPlant2, v_max);
-    if (learner_) { instance->attachLearner(learner_); }
     return instance;
   }
 };
