@@ -1,6 +1,7 @@
 // ICNOR + learner closed-loop checks against SimBLDC.
 // clang++ -std=c++20 -O2 -I. test/icnor_test.cpp -o icnor_test && ./icnor_test
 #include <cstdio>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -119,14 +120,15 @@ static DefArmSys arm(double inertia, double fric, double grav_nm) {
 }
 
 // ITAE (arm rad * s^2) of the last of `reps` passes over the targets
-static double arm_itae(bool learn, int reps) {
+static double arm_itae(bool learn, int reps, int *flips = nullptr) {
   DefArmSys truth = arm(0.6, 1.5, 12.0);
   DefArmSys est = arm(0.6 / 2.5, 1.5 / 3.0, 12.0 / 1.4);
   SimBLDC sim(truth);
   sim.SetCurrentLimit(60_A_);
   ICNORPositionControl ctl(est);
   ctl.setConstraints(radps_t(est.def_bldc.free_speed) * 0.85, 60_A_);
-  if (learn) ctl.attachLearner("");
+  auto learner = learn ? ctl.attachLearner("") : nullptr;
+  int last_delay = -1;
 
   double itae = 0;
   for (int rep = 0; rep < reps; ++rep) {
@@ -137,6 +139,10 @@ static double arm_itae(bool learn, int reps) {
         sim.setControlTarget(ctl.getOutput(
             T, 0_radps_, sim.getPosition(), sim.getVelocity()));
         sim.Tick(10_ms_);
+        if (learner && flips && learner->delaySteps() != last_delay) {
+          if (last_delay >= 0) ++*flips;
+          last_delay = learner->delaySteps();
+        }
         itae += std::abs((T - sim.getPosition()).value() / 60.0) * k * 1e-4;
       }
     }
@@ -144,14 +150,51 @@ static double arm_itae(bool learn, int reps) {
   return itae;
 }
 
+// Learner freezes once settled, and a burst of sensor noise is rolled back.
+static void learner_freeze_and_rollback() {
+  DefArmSys truth = arm(0.6, 1.5, 12.0);
+  DefArmSys est = arm(0.6 / 2.5, 1.5 / 3.0, 12.0 / 1.4);
+  ICNORPositionControl ctl(est);
+  ctl.setConstraints(radps_t(est.def_bldc.free_speed) * 0.85, 60_A_);
+  auto learner = ctl.attachLearner("");
+  SimBLDC sim(truth);
+  sim.SetCurrentLimit(60_A_);
+  std::mt19937 rng(3);
+  std::normal_distribution<double> noise(0.0, 1.0);
+  auto run = [&](int reps, double vel_noise) {
+    for (int rep = 0; rep < reps; ++rep)
+      for (double tgt : {1.2, -0.3, 0.8, 0.0, 1.5, 0.4})
+        for (int k = 0; k < 250; ++k) {
+          sim.setControlTarget(ctl.getOutput(truth.toNative(radian_t(tgt)),
+              0_radps_, sim.getPosition(),
+              sim.getVelocity() + radps_t(vel_noise * noise(rng))));
+          sim.Tick(10_ms_);
+        }
+  };
+  run(16, 0.0);
+  check(learner->frozen(), "learner frozen after settling");
+  const double z = learner->getCurrentTuning().z_fudge;
+  run(2, 60.0);
+  run(4, 0.0);
+  const double z_after = learner->getCurrentTuning().z_fudge;
+  char msg[96];
+  std::snprintf(msg, sizeof msg, "noise burst rolled back: z %.3f -> %.3f", z,
+      z_after);
+  check(std::abs(z_after - z) < 0.05 * z, msg);
+}
+
 int main() {
   for (auto &s : scenarios()) run_scenario(s);
 
-  const double base = arm_itae(false, 1), learned = arm_itae(true, 3);
+  int flips = 0;
+  const double base = arm_itae(false, 1), learned = arm_itae(true, 3, &flips);
   char msg[96];
   std::snprintf(msg, sizeof msg, "arm learning: ITAE %.3f -> %.3f", base,
       learned);
   check(learned < 0.7 * base, msg);
+  std::snprintf(msg, sizeof msg, "arm learning: %d delay switches", flips);
+  check(flips <= 1, msg);
+  learner_freeze_and_rollback();
 
   std::printf(failures ? "%d failed\n" : "all passed\n", failures);
   return failures ? 1 : 0;

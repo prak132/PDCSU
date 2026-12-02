@@ -84,6 +84,7 @@ public:
 
   icnor_internal::ICNORTuningParameters getCurrentTuning() const;
   int delaySteps() const { return best_delay_; }
+  bool frozen() const { return frozen_; }
 
   void loadAsync();
   void saveAsync();
@@ -91,18 +92,26 @@ public:
 private:
   struct RLS {
     std::array<double, 4> th{};
-    std::array<std::array<double, 4>, 4> P{};
-    double mse = 1e-4;
+    std::array<std::array<double, 4>, 4> R{};
+    double mse = 1e-4, var = 1e-4;
     void reset(const std::array<double, 4> &theta, double p0) {
       th = theta;
       for (int i = 0; i < 4; ++i)
-        for (int j = 0; j < 4; ++j) P[i][j] = i == j ? p0 : 0.0;
+        for (int j = 0; j < 4; ++j) R[i][j] = i == j ? 1.0 / p0 : 0.0;
+    }
+    double nmse() const { return mse / std::max(var, 1e-12); }
+    void predict(const std::array<double, 4> &phi, double y) {
+      double e = y;
+      for (int i = 0; i < 4; ++i) e -= th[i] * phi[i];
+      mse += 0.002 * (e * e - mse);
+      var += 0.002 * (y * y - var);
     }
     void update(const std::array<double, 4> &phi, double y);
   };
   struct Hist {
     double n = 0, u_eff = 0, intent = 0, load = 0, fric = 0, r = 0;
     bool trainable = false;
+    bool saturated = false;
     std::array<double, kIn> in{};
   };
 
@@ -112,6 +121,11 @@ private:
   static constexpr long kSaveEvery = 1000;
   static constexpr double kP0 = 1.0;
   static constexpr long kPickDelayAt = 200;
+  static constexpr int kSwitchDwell = 500;
+  static constexpr double kLambda = 0.998;
+  static constexpr double kMaxStepDn = 0.5;
+  static constexpr double kFreezeChange = 0.03;
+  static constexpr double kUnfreezeRatio = 2.0;
 
   double a_hat() const;
   double forward(const std::array<double, kIn> &x,
@@ -125,12 +139,21 @@ private:
   const icnor_internal::ICNORLearnerMinInfo info_;
   std::array<RLS, kMaxDelay + 1> rls_;
   int best_delay_ = 1;
+  int switch_cand_ = -1;
+  int switch_count_ = 0;
   std::array<Hist, kMaxDelay + 1> ring_{};
   int head_ = 0;
   long seen_ = 0;
   long rls_updates_ = 0;
   long trained_ = 0;
   double residual_limit_ = 0.1;
+  double saved_nmse_ = -1.0;
+  long last_checkpoint_ = 0;
+  bool frozen_ = false;
+  double freeze_nmse_ = 0.0;
+  bool have_prev_tuning_ = false;
+  icnor_internal::ICNORTuningParameters prev_tuning_;
+  std::string last_saved_;
 
   std::array<std::array<double, kIn>, kHid> W1_{};
   std::array<double, kHid> b1_{}, W2_{};
@@ -172,21 +195,46 @@ inline std::string ICNORLearner::storagePath() const {
 }
 
 inline void ICNORLearner::RLS::update(const std::array<double, 4> &phi, double y) {
-  std::array<double, 4> Pphi{};
-  double denom = 0.0, e = y, tr = 0.0;
+  std::array<double, 4> Rphi{};
+  double e = y, s = 0.0;
   for (int i = 0; i < 4; ++i) {
-    for (int j = 0; j < 4; ++j) Pphi[i] += P[i][j] * phi[j];
+    for (int j = 0; j < 4; ++j) Rphi[i] += R[i][j] * phi[j];
     e -= th[i] * phi[i];
-    tr += P[i][i];
   }
-  const double lambda = tr > 4.0 * kP0 ? 1.0 : 0.998;
-  for (int i = 0; i < 4; ++i) denom += phi[i] * Pphi[i];
-  denom += lambda;
+  for (int i = 0; i < 4; ++i) s += phi[i] * Rphi[i];
+  const double c = s > 1e-12 ? (1.0 - kLambda) / s : 0.0;
+  for (int i = 0; i < 4; ++i)
+    for (int j = 0; j < 4; ++j)
+      R[i][j] += phi[i] * phi[j] - c * Rphi[i] * Rphi[j];
+  std::array<std::array<double, 4>, 4> L{};
   for (int i = 0; i < 4; ++i) {
-    th[i] += Pphi[i] / denom * e;
-    for (int j = 0; j < 4; ++j) P[i][j] = (P[i][j] - Pphi[i] * Pphi[j] / denom) / lambda;
+    for (int j = 0; j <= i; ++j) {
+      double sum = R[i][j];
+      for (int k = 0; k < j; ++k) sum -= L[i][k] * L[j][k];
+      if (i == j) {
+        if (sum <= 1e-12) return;
+        L[i][i] = std::sqrt(sum);
+      } else {
+        L[i][j] = sum / L[j][j];
+      }
+    }
   }
+  std::array<double, 4> g = phi;
+  for (int i = 0; i < 4; ++i) {
+    for (int k = 0; k < i; ++k) g[i] -= L[i][k] * g[k];
+    g[i] /= L[i][i];
+  }
+  for (int i = 3; i >= 0; --i) {
+    for (int k = i + 1; k < 4; ++k) g[i] -= L[k][i] * g[k];
+    g[i] /= L[i][i];
+  }
+  for (int i = 0; i < 4; ++i) th[i] += g[i] * e;
+  th[0] = std::clamp(th[0], 1e-3, 0.95);
+  th[1] = std::clamp(th[1], 0.2 * th[0], 5.0 * th[0]);
+  th[2] = std::clamp(th[2], 0.0, 5.0 * th[0]);
+  th[3] = std::clamp(th[3], -0.3 * th[0], 0.3 * th[0]);
   mse += 0.002 * (e * e - mse);  // ~5 s window at 100 Hz
+  var += 0.002 * (y * y - var);
 }
 
 inline double ICNORLearner::a_hat() const {
@@ -245,17 +293,41 @@ inline double ICNORLearner::step(const icnor_internal::ICNORLearnerStep &s) {
   if (seen_ > kMaxDelay) {
     const Hist &prev = at(0);
     const double dn = s.n - prev.n;
-    if (std::abs(prev.n) > kStick || std::abs(s.n) > kStick) {
-      for (int d = 0; d <= kMaxDelay; ++d)
-        rls_[d].update({at(d).u_eff - prev.n, -prev.load, -prev.fric, -1.0}, dn);
+    bool saturated = false;
+    for (int d = 0; d <= kMaxDelay; ++d) saturated |= at(d).saturated;
+    if ((std::abs(prev.n) > kStick || std::abs(s.n) > kStick) && !saturated &&
+        std::abs(dn) < kMaxStepDn) {
+      for (int d = 0; d <= kMaxDelay; ++d) {
+        const std::array<double, 4> phi{
+            at(d).u_eff - prev.n, -prev.load, -prev.fric, -1.0};
+        if (frozen_) rls_[d].predict(phi, dn);
+        else rls_[d].update(phi, dn);
+      }
       ++rls_updates_;
-      const double margin = rls_updates_ == kPickDelayAt ? 1.0 : 0.8;
-      if (rls_updates_ >= kPickDelayAt) {
+      if (frozen_ &&
+          rls_[best_delay_].nmse() > kUnfreezeRatio * freeze_nmse_) {
+        frozen_ = false;
+        have_prev_tuning_ = false;
+      }
+      if (rls_updates_ == kPickDelayAt) {
         for (int d = 0; d <= kMaxDelay; ++d)
-          if (rls_[d].mse < margin * rls_[best_delay_].mse) best_delay_ = d;
+          if (rls_[d].mse < rls_[best_delay_].mse) best_delay_ = d;
+      } else if (rls_updates_ > kPickDelayAt) {
+        int cand = best_delay_;
+        for (int d = 0; d <= kMaxDelay; ++d)
+          if (rls_[d].mse < 0.8 * rls_[cand].mse) cand = d;
+        if (cand == best_delay_) {
+          switch_count_ = 0;
+        } else if (cand != switch_cand_) {
+          switch_cand_ = cand;
+          switch_count_ = 1;
+        } else if (++switch_count_ >= kSwitchDwell) {
+          best_delay_ = cand;
+          switch_count_ = 0;
+        }
       }
       const Hist &j = at(best_delay_);
-      if (j.trainable && residual_limit_ > 0.0 &&
+      if (!frozen_ && j.trainable && residual_limit_ > 0.0 &&
           rls_updates_ >= kPickDelayAt) {
         const double a = a_hat();
         const double e = dn - a * (j.intent - prev.n);
@@ -281,43 +353,74 @@ inline double ICNORLearner::step(const icnor_internal::ICNORLearnerStep &s) {
   }
 
   const double u = s.base + r;
-  double u_eff = std::clamp(u, -1.0, 1.0);
-  u_eff = std::clamp(u_eff, s.n - info_.dmax, s.n + info_.dmax);
+  const double u_out = std::clamp(u, -1.0, 1.0);
+  const double u_eff = std::clamp(u_out, s.n - info_.dmax, s.n + info_.dmax);
   head_ = (head_ + 1) % (kMaxDelay + 1);
   at(0) = Hist{s.n, u_eff, s.intent, s.load, s.fric, r,
-      s.active && std::abs(u_eff - u) < 1e-9, x};
+      s.active && std::abs(u_eff - u) < 1e-9, std::abs(u_eff - u_out) > 1e-9,
+      x};
   ++seen_;
   std::rotate(r_hist_.rbegin(), r_hist_.rbegin() + 1, r_hist_.rend());
   r_hist_[0] = r;
 
-  if (rls_updates_ > 0 && rls_updates_ % kSaveEvery == 0) saveAsync();
+  if (rls_updates_ > 0 && rls_updates_ % kSaveEvery == 0 &&
+      rls_updates_ != last_checkpoint_) {
+    last_checkpoint_ = rls_updates_;
+    const double nm = rls_[best_delay_].nmse();
+    const auto t = getCurrentTuning();
+    if (!frozen_ && have_prev_tuning_ && rls_updates_ > kPickDelayAt) {
+      auto rel = [](double a, double b) {
+        return std::abs(a - b) / std::max(std::abs(b), 1e-6);
+      };
+      if (rel(t.z_fudge, prev_tuning_.z_fudge) < kFreezeChange &&
+          rel(t.load_scale, prev_tuning_.load_scale) < kFreezeChange &&
+          rel(t.friction_scale, prev_tuning_.friction_scale) < kFreezeChange) {
+        frozen_ = true;
+        freeze_nmse_ = nm;
+      }
+    }
+    prev_tuning_ = t;
+    have_prev_tuning_ = true;
+    if (saved_nmse_ < 0.0 || nm <= 1.25 * saved_nmse_) {
+      saved_nmse_ = nm;
+      last_saved_ = serialize();
+      saveAsync();
+    } else if (nm > 2.0 * saved_nmse_ && !last_saved_.empty()) {
+      std::istringstream in(last_saved_);
+      deserialize(in);
+      frozen_ = false;
+      have_prev_tuning_ = false;
+    } else {
+      saved_nmse_ *= 1.1;
+    }
+  }
   return r;
 }
 
 inline std::string ICNORLearner::serialize() const {
   std::ostringstream o;
-  o << std::setprecision(17) << "icnor-rnn1 " << best_delay_ << ' '
+  o << std::setprecision(17) << "icnor-rnn2 " << best_delay_ << ' '
     << rls_updates_ << ' ' << trained_;
   for (double v : rls_[best_delay_].th) o << ' ' << v;
   for (const auto &row : W1_)
     for (double v : row) o << ' ' << v;
   for (double v : b1_) o << ' ' << v;
   for (double v : W2_) o << ' ' << v;
-  o << ' ' << b2_ << '\n';
+  o << ' ' << b2_ << ' ' << saved_nmse_ << '\n';
   return o.str();
 }
 
 inline bool ICNORLearner::deserialize(std::istream &in) {
   std::string tag;
   std::array<double, 4> th{};
-  if (!(in >> tag) || tag != "icnor-rnn1") return false;
+  if (!(in >> tag) || tag != "icnor-rnn2") return false;
   if (!(in >> best_delay_ >> rls_updates_ >> trained_)) return false;
   for (double &v : th) in >> v;
   for (auto &row : W1_)
     for (double &v : row) in >> v;
   for (double &v : b1_) in >> v;
   for (double &v : W2_) in >> v;
-  in >> b2_;
+  in >> b2_ >> saved_nmse_;
   if (!in || best_delay_ < 0 || best_delay_ > kMaxDelay) return false;
   for (auto &r : rls_) r.reset(th, 0.1 * kP0);  // trust saved values more
   return true;
@@ -335,6 +438,9 @@ inline void ICNORLearner::pickUpLoaded() {
   b1_ = p.b1_;
   W2_ = p.W2_;
   b2_ = p.b2_;
+  saved_nmse_ = p.saved_nmse_;
+  last_checkpoint_ = rls_updates_;
+  last_saved_ = serialize();
   pending_.reset();
 }
 
