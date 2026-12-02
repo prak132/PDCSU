@@ -30,9 +30,9 @@ public:
                          (ir * def_sys.def_bldc.stall_torque)) {}
 
   void setLoadAdjustments(double scale, double bias_nm, double friction_scale) {
-    load_scale_ = std::clamp(scale, 0.5, 2.0);
+    load_scale_ = std::clamp(scale, 0.2, 5.0);
     load_bias_nm_ = bias_nm;
-    friction_scale_ = std::clamp(friction_scale, 0.5, 2.0);
+    friction_scale_ = std::clamp(friction_scale, 0.0, 5.0);
   }
 
   double FF(radian_t theta, radps_t omega, double og_output, bool cut) const {
