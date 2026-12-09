@@ -716,11 +716,11 @@ using amp_t = Unit<detail::Fraction<1>, detail::Fraction<0>,
 using radian_t =
     Unit<detail::Fraction<1>, detail::Fraction<0>, detail::Fraction<0>,
         detail::Fraction<0>, detail::Fraction<0>, detail::Fraction<1>>;
-using degree_t = Unit<detail::Fraction<1745329, 100000000>, detail::Fraction<0>,
+using degree_t = Unit<detail::Fraction<1742761, 99852850>, detail::Fraction<0>,
     detail::Fraction<0>, detail::Fraction<0>, detail::Fraction<0>,
     detail::Fraction<1>, detail::LengthMetricTag, detail::MassMetricTag,
     detail::TimeSecondTag, detail::CurrentAmpTag, detail::AngleDegreeTag>;
-using rotation_t = Unit<detail::Fraction<62832, 10000>, detail::Fraction<0>,
+using rotation_t = Unit<detail::Fraction<710, 113>, detail::Fraction<0>,
     detail::Fraction<0>, detail::Fraction<0>, detail::Fraction<0>,
     detail::Fraction<1>, detail::LengthMetricTag, detail::MassMetricTag,
     detail::TimeSecondTag, detail::CurrentAmpTag, detail::AngleRotationTag>;

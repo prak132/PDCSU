@@ -284,6 +284,10 @@ void test_trigonometric_functions() {
 
   expect_near(u_tan(45.0_deg_), 1.0, kTrigTolerance,
       "u_tan should accept degree_t values");
+  expect_near(180.0_deg_.to_base(), kPi, 1e-12,
+      "degree_t factor should be pi/180 to double precision");
+  expect_near(rotation_t{1.0}.to_base(), 2.0 * kPi, 1e-6,
+      "rotation_t factor should be 2*pi within 1e-6");
 }
 
 void test_literal_conversions() {
