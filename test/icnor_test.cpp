@@ -183,8 +183,39 @@ static void learner_freeze_and_rollback() {
   check(std::abs(z_after - z) < 0.05 * z, msg);
 }
 
+// Constant friction
+static void coulomb_friction_scale() {
+  DefArmSys sys = arm(0.6, 6.0, 0.0);
+  ICNORPositionControl ctl(sys);
+  ctl.setConstraints(radps_t(sys.def_bldc.free_speed) * 0.85, 60_A_);
+  auto learner = ctl.attachLearner("");
+  const double fs = radps_t(sys.def_bldc.free_speed).value();
+  const double wr = (sys.def_bldc.operating_voltage / sys.def_bldc.stall_current).value();
+  const double stall = sys.def_bldc.stall_torque.value() * wr /
+                       (wr + sys.circuit_res.value());
+  const double J = sys.inertia.value(), fr = sys.friction.value();
+  double x = 0, w = 0;
+  for (int k = 0; k < 6000; ++k) {
+    const double t = k * 0.01, T = 30 * std::sin(t), P = 30 * std::cos(t);
+    const double u = std::clamp(ctl.getOutput(radian_t(T), radps_t(P),
+        radian_t(x), radps_t(w)), -1.0, 1.0);
+    for (int i = 0; i < 20; ++i) {
+      const double tau = stall * (u - w / fs), h = 0.0005;
+      if (w == 0 && std::abs(tau) < fr) break;
+      const double w1 = w + h * (tau - std::copysign(fr, w != 0 ? w : tau)) / J;
+      x += 0.5 * (w + w1) * h;
+      w = w * w1 < 0 ? 0 : w1;
+    }
+  }
+  const double fric = learner->getCurrentTuning().friction_scale;
+  char msg[96];
+  std::snprintf(msg, sizeof msg, "coulomb friction scale %.2f", fric);
+  check(fric > 0.7 && fric < 1.5, msg);
+}
+
 int main() {
   for (auto &s : scenarios()) run_scenario(s);
+  coulomb_friction_scale();
 
   int flips = 0;
   const double base = arm_itae(false, 1), learned = arm_itae(true, 3, &flips);

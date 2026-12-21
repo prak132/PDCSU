@@ -5,7 +5,9 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -15,6 +17,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <tuple>
 #include <utility>
@@ -25,6 +28,9 @@
 
 #ifdef _MSC_VER
 #include "corecrt_math_defines.h"
+#endif
+#ifndef _WIN32
+#include <unistd.h>
 #endif
 
 /* Inexpensive Constrained Nonlinear Optimal Regulator */
@@ -399,7 +405,7 @@ inline double ICNORLearner::step(const icnor_internal::ICNORLearnerStep &s) {
 
 inline std::string ICNORLearner::serialize() const {
   std::ostringstream o;
-  o << std::setprecision(17) << "icnor-rnn2 " << best_delay_ << ' '
+  o << std::setprecision(17) << "icnor-rnn3 " << best_delay_ << ' '
     << rls_updates_ << ' ' << trained_;
   for (double v : rls_[best_delay_].th) o << ' ' << v;
   for (const auto &row : W1_)
@@ -413,7 +419,7 @@ inline std::string ICNORLearner::serialize() const {
 inline bool ICNORLearner::deserialize(std::istream &in) {
   std::string tag;
   std::array<double, 4> th{};
-  if (!(in >> tag) || tag != "icnor-rnn2") return false;
+  if (!(in >> tag) || tag != "icnor-rnn3") return false;
   if (!(in >> best_delay_ >> rls_updates_ >> trained_)) return false;
   for (double &v : th) in >> v;
   for (auto &row : W1_)
@@ -476,8 +482,17 @@ inline void ICNORLearner::saveAsync() {
       io_future_.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
     return;  // never block the control loop on disk
   io_future_ = std::async(std::launch::async, [path, data = serialize()] {
-    std::ofstream out(path, std::ios::trunc);
-    out << data;
+    const std::string tmp = path + ".tmp";
+    std::FILE *f = std::fopen(tmp.c_str(), "w");
+    if (!f) return;
+    bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size() &&
+              std::fflush(f) == 0;
+#ifndef _WIN32
+    ok = ok && fsync(fileno(f)) == 0;
+#endif
+    ok = std::fclose(f) == 0 && ok;
+    std::error_code ec;
+    if (ok) std::filesystem::rename(tmp, path, ec);
   });
 }
 
@@ -1138,7 +1153,7 @@ public:
       residual = learner_->step(ICNORLearnerStep{n,
           orig_output + accumulator_output, main_output + accumulator_output,
           (plant.load_function(x0, v0) + visc).value() * tau_norm,
-          plant.friction.value() * tau_norm * std::tanh(2.0 * n),  // SimBLDC shape
+          plant.friction.value() * tau_norm * std::tanh(n / 0.002),
           pos_error.value(), !cut});
     }
 

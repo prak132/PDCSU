@@ -59,8 +59,8 @@ public:
                                               // experimental data
     }
 
-    nm_t total_load = total_external + friction_load;
-    nm_t adjusted_nm = total_load * load_scale_ + load_bias_nm_ * 1_Nm_;
+    nm_t adjusted_nm = total_external * load_scale_ + friction_load +
+                       load_bias_nm_ * 1_Nm_;
 
     return (adjusted_nm * velFF_conversion).value();
   }
